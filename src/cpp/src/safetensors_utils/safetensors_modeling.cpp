@@ -39,6 +39,8 @@
 #include "modeling/models/youtu/modeling_youtu.hpp"
 #include "modeling/models/qwen3_5/processing_qwen3_5.hpp"
 #include "modeling/models/qwen3_5/modeling_qwen3_5_text.hpp"
+#include "modeling/models/gemma4/processing_gemma4.hpp"
+#include "modeling/models/gemma4/modeling_gemma4.hpp"
 #include "modeling/weights/quantization_config.hpp"
 
 using namespace ov;
@@ -656,6 +658,10 @@ std::shared_ptr<ov::Model> create_model_with_modeling_api(
         cfg.mlp_bias = has_key("model.layers[0].mlp.gate_proj.bias");
         cfg.tie_word_embeddings = !has_key("lm_head.weight");
         ov_model = ov::genai::modeling::models::create_youtu_llm_model(cfg, source, finalizer);
+    } else if (hf_config.model_type == "gemma4") {
+        auto gemma4_cfg = ov::genai::modeling::models::Gemma4Config::from_json_file(model_dir);
+        ov_model = ov::genai::modeling::models::create_gemma4_text_model(
+            gemma4_cfg.text, source, finalizer);
     } else if (hf_config.model_type == "qwen3_5_moe" || hf_config.model_type == "qwen3_5") {
         // Parse Qwen3.5 config from the model directory
         auto qwen35_cfg = ov::genai::modeling::models::Qwen3_5Config::from_json_file(model_dir);
@@ -987,10 +993,12 @@ std::shared_ptr<ov::Model> create_from_safetensors(
 
     // Check if new modeling API should be used
     const bool force_modeling_api = (model_type == "qwen3_next" || model_type == "qwen3_5_moe" || model_type == "qwen3_5"
-                                  || model_type == "youtu" || model_type == "youtu_llm");
-    if (((model_type == "qwen3" || model_type == "qwen3_moe" || model_type == "qwen3_next" || 
+                                  || model_type == "youtu" || model_type == "youtu_llm"
+                                  || model_type == "gemma4");
+    if (((model_type == "qwen3" || model_type == "qwen3_moe" || model_type == "qwen3_next" ||
           model_type == "qwen3_5_moe" || model_type == "qwen3_5" ||
-          model_type == "smollm3" || model_type == "youtu_llm" || model_type == "youtu") &&
+          model_type == "smollm3" || model_type == "youtu_llm" || model_type == "youtu"
+          || model_type == "gemma4") &&
          (use_modeling_api() || force_modeling_api))) {
         std::cout << "[Safetensors] Using new modeling API" << std::endl;
         model = create_model_with_modeling_api(config, st_data, final_quant_config, model_dir);
