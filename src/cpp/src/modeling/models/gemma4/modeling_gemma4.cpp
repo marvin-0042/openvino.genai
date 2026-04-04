@@ -254,7 +254,6 @@ Gemma4Experts::Gemma4Experts(BuilderContext& ctx, const std::string& name,
         [this](WeightParameter& param, weights::WeightSource& source,
                weights::WeightFinalizer& /*finalizer*/, const std::string& weight_name,
                const std::optional<int>& /*shard_id*/) {
-            std::cout << "[Gemma4 Experts] Chunking gate_up_proj: " << weight_name << std::endl;
             const auto& full = source.get_tensor(weight_name);
             auto shape = full.get_shape();  // [E, 2*inter, H]
             auto elem_size = full.get_element_type().size();
@@ -486,10 +485,6 @@ Tensor Gemma4Model::forward(const Tensor& input_ids, const Tensor& position_ids,
 
     // Process each layer
     for (int32_t i = 0; i < static_cast<int32_t>(layers_.size()); ++i) {
-        std::cout << "[Gemma4] Building layer " << i
-                  << " (" << cfg_.layer_types.at(static_cast<size_t>(i))
-                  << ", head_dim=" << cfg_.layer_head_dim(i)
-                  << ", rotary=" << cfg_.layer_rotary_ndims(i) << ")" << std::endl;
         // Compute RoPE for this layer's specific config
         auto head_dim_i = cfg_.layer_head_dim(i);
         auto rotary_ndims_i = cfg_.layer_rotary_ndims(i);
@@ -590,9 +585,7 @@ std::shared_ptr<ov::Model> create_gemma4_text_model(
     auto beam_idx = ctx.parameter("beam_idx", ov::element::i32, ov::PartialShape{-1});
 
     // Build graph
-    std::cout << "[Gemma4] Building compute graph..." << std::endl;
     auto logits = model.forward(input_ids, position_ids, beam_idx, attention_mask);
-    std::cout << "[Gemma4] Graph built successfully" << std::endl;
 
     // Create OV model
     auto result = std::make_shared<ov::op::v0::Result>(logits.output());
