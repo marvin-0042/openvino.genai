@@ -495,8 +495,19 @@ Tensor Gemma4Model::forward(const Tensor& input_ids, const Tensor& position_ids,
         auto rotary_ndims_i = cfg_.layer_rotary_ndims(i);
         auto rope_theta_i = cfg_.layer_rope_theta(i);
 
-        // Generate cos/sin based on the rotary dimensions (not full head_dim for partial rotary)
-        auto cos_sin = ops::llm::rope_cos_sin(position_ids, rotary_ndims_i, rope_theta_i, policy);
+        // For partial rotary (full-attention layers):
+        // HF computes inv_freq = 1/(theta^(arange(0, 2*rotary_dim, 2) / HEAD_DIM))
+        // where HEAD_DIM=512 is the denominator, generating rotary_dim/2=64 frequencies.
+        // rope_cos_sin(pos, dim, theta) computes 1/(theta^(2i/dim)) for i in [0, dim/2).
+        // To match HF, we must pass head_dim (512) so the exponent denominator is correct,
+        // then slice to only keep the first rotary_ndims/2 frequencies.
+        auto cos_sin = ops::llm::rope_cos_sin(position_ids, head_dim_i, rope_theta_i, policy);
+        if (rotary_ndims_i < head_dim_i) {
+            // Slice cos/sin from [B, S, head_dim/2] to [B, S, rotary_ndims/2]
+            int64_t half_rotary = static_cast<int64_t>(rotary_ndims_i) / 2;
+            cos_sin.first = ops::slice(cos_sin.first, int64_t(0), half_rotary, int64_t(1), int64_t(2));
+            cos_sin.second = ops::slice(cos_sin.second, int64_t(0), half_rotary, int64_t(1), int64_t(2));
+        }
 
         hidden_states = layers_[static_cast<size_t>(i)].forward(
             hidden_states, beam_idx, cos_sin.first, cos_sin.second, attention_mask);
