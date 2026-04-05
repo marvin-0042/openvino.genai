@@ -22,6 +22,24 @@ namespace genai {
 namespace modeling {
 namespace models {
 
+namespace {
+class InMemoryWeightSource : public weights::WeightSource {
+public:
+    void add(const std::string& name, ov::Tensor tensor) { tensors_[name] = std::move(tensor); }
+    std::vector<std::string> keys() const override {
+        std::vector<std::string> k;
+        for (const auto& p : tensors_) k.push_back(p.first);
+        return k;
+    }
+    bool has(const std::string& name) const override { return tensors_.count(name) > 0; }
+    const ov::Tensor& get_tensor(const std::string& name) const override {
+        return tensors_.at(name);
+    }
+private:
+    std::unordered_map<std::string, ov::Tensor> tensors_;
+};
+}  // namespace
+
 // ===========================================================================
 // Gemma4RMSNorm
 // ===========================================================================
@@ -287,8 +305,9 @@ Gemma4Experts::Gemma4Experts(BuilderContext& ctx, const std::string& name,
       moe_intermediate_size_(cfg.moe_intermediate_size),
       num_experts_(cfg.num_experts),
       top_k_(cfg.top_k_experts) {
-    // Register parameters matching safetensors names.
-    // Default weight loader handles loading (and int4 quantization if enabled).
+    // Expert weights: [E, 2*inter, H] and [E, H, inter] — total ~1.5GB per layer bf16.
+    // For 30 layers = 45GB bf16 — requires GPU with >48GB VRAM or pre-quantized model.
+    // The default weight loader handles quantization if OV_GENAI_INFLIGHT_QUANT is set.
     gate_up_proj_param_ = &register_parameter("gate_up_proj");
     down_proj_param_ = &register_parameter("down_proj");
 }
@@ -316,7 +335,7 @@ Tensor Gemma4Experts::forward(const Tensor& hidden_states,
         zeros.output(), topk_indices.output(), topk_weights.output(), scatter_axis_node);
     Tensor routing(scatter, op_ctx);  // [T, E]
 
-    // Batched matmul over all experts (single weight tensor)
+    // Batched matmul over all experts
     auto perm = ops::const_vec(op_ctx, std::vector<int64_t>{1, 0});
     auto routing_t = Tensor(std::make_shared<ov::op::v1::Transpose>(routing.output(), perm), op_ctx);
     auto routing_3d = routing_t.unsqueeze(-1);  // [E, T, 1]
@@ -324,26 +343,21 @@ Tensor Gemma4Experts::forward(const Tensor& hidden_states,
     auto flat_3d = hidden_states.unsqueeze(0);  // [1, T, H]
     auto tiled = ops::tensor::tile(flat_3d, {static_cast<int64_t>(num_experts_), 1, 1});
 
-    auto gate_up_w = gate_up_proj_weight();  // [E, 2*inter, H]
-    auto down_w = down_proj_weight();         // [E, H, inter]
+    auto gate_up_w = gate_up_proj_weight();
+    auto down_w = down_proj_weight();
     auto tiled_cast = tiled.to(gate_up_w.dtype());
 
     auto gate_up_bmm = ops::matmul(tiled_cast, gate_up_w, false, true);
     auto gate_bmm = ops::slice(gate_up_bmm, int64_t(0),
-                                static_cast<int64_t>(moe_intermediate_size_),
-                                int64_t(1), int64_t(2));
-    auto up_bmm = ops::slice(gate_up_bmm,
-                              static_cast<int64_t>(moe_intermediate_size_),
-                              static_cast<int64_t>(2 * moe_intermediate_size_),
-                              int64_t(1), int64_t(2));
+                                static_cast<int64_t>(moe_intermediate_size_), int64_t(1), int64_t(2));
+    auto up_bmm = ops::slice(gate_up_bmm, static_cast<int64_t>(moe_intermediate_size_),
+                              static_cast<int64_t>(2 * moe_intermediate_size_), int64_t(1), int64_t(2));
     auto activated = ops::nn::gelu(gate_bmm, true) * up_bmm;
-
     auto down_bmm = ops::matmul(activated, down_w, false, true);
 
     auto weighted = down_bmm * routing_3d.to(down_bmm.dtype());
     auto reduce_axis = ops::const_vec(op_ctx, std::vector<int64_t>{0});
-    auto reduced = std::make_shared<ov::op::v1::ReduceSum>(
-        weighted.output(), reduce_axis, false);
+    auto reduced = std::make_shared<ov::op::v1::ReduceSum>(weighted.output(), reduce_axis, false);
     return Tensor(reduced, op_ctx);
 }
 
@@ -565,6 +579,8 @@ std::shared_ptr<ov::Model> create_gemma4_text_model(
     result->set_friendly_name("logits");
     auto ov_model = ctx.build_model({result->output(0)});
     ov_model->set_rt_info(ov::element::f16, {"runtime_options", ov::hint::kv_cache_precision.name()});
+    // MoE expert weights are 1GB+ — request large USM allocations on GPU
+    ov_model->set_rt_info("YES", {"runtime_options", "GPU_ENABLE_LARGE_ALLOCATIONS"});
     return ov_model;
 }
 
