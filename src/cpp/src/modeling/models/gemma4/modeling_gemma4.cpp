@@ -62,6 +62,7 @@ Gemma4Attention::Gemma4Attention(BuilderContext& ctx, const std::string& name,
       head_dim_(cfg.layer_head_dim(layer_idx)),
       hidden_size_(cfg.hidden_size),
       rotary_ndims_(cfg.layer_rotary_ndims(layer_idx)),
+      sliding_window_(cfg.is_full_attention(layer_idx) ? 0 : cfg.sliding_window),
       is_full_attention_(cfg.is_full_attention(layer_idx)),
       k_eq_v_(is_full_attention_ && cfg.attention_k_eq_v),
       q_norm_(ctx, "q_norm", cfg.rms_norm_eps, this, true),
@@ -145,6 +146,48 @@ Tensor Gemma4Attention::forward(const Tensor& hidden_states,
 
     // 8. Attention mask + SDPA (scaling = 1.0, not 1/sqrt(d))
     auto mask = ops::llm::build_kv_causal_mask_with_attention(q_rot, k_expanded, attention_mask);
+
+    // Apply sliding window: mask out positions beyond the window
+    if (sliding_window_ > 0) {
+        // mask is [B, 1, q_len, kv_len] additive mask (0=attend, -65504=mask)
+        // For sliding window: also mask where (kv_pos < q_pos - window + 1)
+        // Build row indices [0..q_len-1] and col indices [0..kv_len-1]
+        // In KV-cache mode: q_pos = kv_len - q_len + i, so the condition becomes
+        // col < kv_len - q_len + row - window + 1
+        // This is equivalent to: col - row < kv_len - q_len - window + 1
+        // Simplify: we add -65504 where the standard causal mask already handles
+        // "future" masking; we additionally mask "too-old" positions.
+        // The causal mask from build_kv_causal_mask_with_attention already handles
+        // the upper triangle. We need to add lower-left masking for the sliding window.
+        // shape::dim returns [1]-shaped gather output; squeeze to scalar for Range
+        auto q_len_s = Tensor(shape::dim(q_rot, 2), ctx_ptr).squeeze(0);      // scalar
+        auto kv_len_s = Tensor(shape::dim(k_expanded, 2), ctx_ptr).squeeze(0); // scalar
+
+        // Build position index tensors
+        auto kv_range = ops::range(kv_len_s, int64_t(0), int64_t(1), ov::element::i64);  // [kv_len]
+        auto q_range = ops::range(q_len_s, int64_t(0), int64_t(1), ov::element::i64);    // [q_len]
+
+        // q_pos in global KV-cache terms: kv_len - q_len + q_local_idx
+        auto kv_minus_q = kv_len_s - q_len_s;
+        auto q_global = q_range + kv_minus_q;  // [q_len]
+
+        // lower_bound = q_global - (window - 1)
+        auto window_const = Tensor(ops::const_scalar(ctx_ptr, static_cast<int64_t>(sliding_window_ - 1)), ctx_ptr);
+        auto lower_bound = q_global - window_const;  // [q_len]
+
+        // Broadcast: kv_range[kv] >= lower_bound[q]
+        auto kv_4d = kv_range.reshape({1, 1, 1, -1});   // [1, 1, 1, kv_len]
+        auto lb_4d = lower_bound.reshape({1, 1, -1, 1}); // [1, 1, q_len, 1]
+        auto in_window = ops::greater_equal(kv_4d, lb_4d);  // [1, 1, q_len, kv_len]
+
+        // Additive mask: 0 where in window, -65504 where outside
+        auto neg_inf = Tensor(ops::const_scalar(ctx_ptr, -65504.0f), ctx_ptr);
+        auto zero_f = Tensor(ops::const_scalar(ctx_ptr, 0.0f), ctx_ptr);
+        auto swa_mask = ops::where(in_window, zero_f, neg_inf);
+
+        mask = mask + swa_mask.to(mask.dtype());
+    }
+
     auto attn_out = ops::llm::sdpa(q_rot, k_expanded, v_expanded,
                                     1.0f, 3, &mask, false, policy);
 
@@ -243,60 +286,11 @@ Gemma4Experts::Gemma4Experts(BuilderContext& ctx, const std::string& name,
       hidden_size_(cfg.hidden_size),
       moe_intermediate_size_(cfg.moe_intermediate_size),
       num_experts_(cfg.num_experts),
-      top_k_(cfg.top_k_experts),
-      num_chunks_((cfg.num_experts + kChunkSize - 1) / kChunkSize) {
-    // Register single parameters matching safetensors names, with custom
-    // weight loaders that slice the fused [E, ...] tensor into chunks
-    // to avoid 1GB+ single USM allocations on GPU.
-
+      top_k_(cfg.top_k_experts) {
+    // Register parameters matching safetensors names.
+    // Default weight loader handles loading (and int4 quantization if enabled).
     gate_up_proj_param_ = &register_parameter("gate_up_proj");
-    gate_up_proj_param_->set_weight_loader(
-        [this](WeightParameter& param, weights::WeightSource& source,
-               weights::WeightFinalizer& /*finalizer*/, const std::string& weight_name,
-               const std::optional<int>& /*shard_id*/) {
-            const auto& full = source.get_tensor(weight_name);
-            auto shape = full.get_shape();  // [E, 2*inter, H]
-            auto elem_size = full.get_element_type().size();
-            size_t row_bytes = shape[1] * shape[2] * elem_size;
-
-            for (int32_t c = 0; c < num_chunks_; ++c) {
-                int64_t start = static_cast<int64_t>(c) * kChunkSize;
-                int64_t end = std::min(start + kChunkSize, static_cast<int64_t>(num_experts_));
-                size_t chunk_len = static_cast<size_t>(end - start);
-
-                ov::Tensor chunk(full.get_element_type(), {chunk_len, shape[1], shape[2]});
-                std::memcpy(chunk.data(),
-                            static_cast<const uint8_t*>(full.data()) + static_cast<size_t>(start) * row_bytes,
-                            chunk_len * row_bytes);
-                gate_up_chunks_.push_back(ops::constant(chunk, param.context()));
-            }
-            // Bind a dummy (first chunk) so the parameter is "bound"
-            param.bind(gate_up_chunks_[0]);
-        });
-
     down_proj_param_ = &register_parameter("down_proj");
-    down_proj_param_->set_weight_loader(
-        [this](WeightParameter& param, weights::WeightSource& source,
-               weights::WeightFinalizer& /*finalizer*/, const std::string& weight_name,
-               const std::optional<int>& /*shard_id*/) {
-            const auto& full = source.get_tensor(weight_name);
-            auto shape = full.get_shape();  // [E, H, inter]
-            auto elem_size = full.get_element_type().size();
-            size_t row_bytes = shape[1] * shape[2] * elem_size;
-
-            for (int32_t c = 0; c < num_chunks_; ++c) {
-                int64_t start = static_cast<int64_t>(c) * kChunkSize;
-                int64_t end = std::min(start + kChunkSize, static_cast<int64_t>(num_experts_));
-                size_t chunk_len = static_cast<size_t>(end - start);
-
-                ov::Tensor chunk(full.get_element_type(), {chunk_len, shape[1], shape[2]});
-                std::memcpy(chunk.data(),
-                            static_cast<const uint8_t*>(full.data()) + static_cast<size_t>(start) * row_bytes,
-                            chunk_len * row_bytes);
-                down_chunks_.push_back(ops::constant(chunk, param.context()));
-            }
-            param.bind(down_chunks_[0]);
-        });
 }
 
 Tensor Gemma4Experts::forward(const Tensor& hidden_states,
@@ -322,57 +316,35 @@ Tensor Gemma4Experts::forward(const Tensor& hidden_states,
         zeros.output(), topk_indices.output(), topk_weights.output(), scatter_axis_node);
     Tensor routing(scatter, op_ctx);  // [T, E]
 
-    // Process experts in chunks — weights pre-split at load time
-    auto input_cast = hidden_states.to(gate_up_chunks_[0].dtype());
-    auto input_3d = input_cast.unsqueeze(0);  // [1, T, H]
+    // Batched matmul over all experts (single weight tensor)
+    auto perm = ops::const_vec(op_ctx, std::vector<int64_t>{1, 0});
+    auto routing_t = Tensor(std::make_shared<ov::op::v1::Transpose>(routing.output(), perm), op_ctx);
+    auto routing_3d = routing_t.unsqueeze(-1);  // [E, T, 1]
 
-    std::vector<Tensor> chunk_outputs;
-    for (int32_t c = 0; c < num_chunks_; ++c) {
-        int64_t start = static_cast<int64_t>(c) * kChunkSize;
-        int64_t end = std::min(start + kChunkSize, static_cast<int64_t>(num_experts_));
-        int64_t this_chunk = end - start;
+    auto flat_3d = hidden_states.unsqueeze(0);  // [1, T, H]
+    auto tiled = ops::tensor::tile(flat_3d, {static_cast<int64_t>(num_experts_), 1, 1});
 
-        const auto& chunk_gate_up = gate_up_chunks_[static_cast<size_t>(c)];
-        const auto& chunk_down = down_chunks_[static_cast<size_t>(c)];
+    auto gate_up_w = gate_up_proj_weight();  // [E, 2*inter, H]
+    auto down_w = down_proj_weight();         // [E, H, inter]
+    auto tiled_cast = tiled.to(gate_up_w.dtype());
 
-        // Slice routing for this chunk: [T, E] -> [T, chunk] -> transpose -> [chunk, T, 1]
-        auto chunk_routing = ops::slice(routing, start, end, int64_t(1), int64_t(1));
-        auto perm = ops::const_vec(op_ctx, std::vector<int64_t>{1, 0});
-        auto chunk_routing_t = Tensor(
-            std::make_shared<ov::op::v1::Transpose>(chunk_routing.output(), perm), op_ctx);
-        auto chunk_routing_3d = chunk_routing_t.unsqueeze(-1);  // [chunk, T, 1]
+    auto gate_up_bmm = ops::matmul(tiled_cast, gate_up_w, false, true);
+    auto gate_bmm = ops::slice(gate_up_bmm, int64_t(0),
+                                static_cast<int64_t>(moe_intermediate_size_),
+                                int64_t(1), int64_t(2));
+    auto up_bmm = ops::slice(gate_up_bmm,
+                              static_cast<int64_t>(moe_intermediate_size_),
+                              static_cast<int64_t>(2 * moe_intermediate_size_),
+                              int64_t(1), int64_t(2));
+    auto activated = ops::nn::gelu(gate_bmm, true) * up_bmm;
 
-        // Tile input to [chunk, T, H]
-        auto tiled = ops::tensor::tile(input_3d, {this_chunk, 1, 1});
+    auto down_bmm = ops::matmul(activated, down_w, false, true);
 
-        // Gate+Up: [chunk, T, H] × [chunk, 2*inter, H]^T -> [chunk, T, 2*inter]
-        auto gate_up_bmm = ops::matmul(tiled, chunk_gate_up, false, true);
-        auto gate_bmm = ops::slice(gate_up_bmm, int64_t(0),
-                                    static_cast<int64_t>(moe_intermediate_size_),
-                                    int64_t(1), int64_t(2));
-        auto up_bmm = ops::slice(gate_up_bmm,
-                                  static_cast<int64_t>(moe_intermediate_size_),
-                                  static_cast<int64_t>(2 * moe_intermediate_size_),
-                                  int64_t(1), int64_t(2));
-
-        auto activated = ops::nn::gelu(gate_bmm, true) * up_bmm;
-
-        // Down: [chunk, T, inter] × [chunk, H, inter]^T -> [chunk, T, H]
-        auto down_bmm = ops::matmul(activated, chunk_down, false, true);
-
-        // Weight by routing and reduce
-        auto weighted = down_bmm * chunk_routing_3d.to(down_bmm.dtype());
-        auto reduce_axis = ops::const_vec(op_ctx, std::vector<int64_t>{0});
-        auto reduced = std::make_shared<ov::op::v1::ReduceSum>(
-            weighted.output(), reduce_axis, false);
-        chunk_outputs.emplace_back(reduced, op_ctx);
-    }
-
-    Tensor result = chunk_outputs[0];
-    for (size_t i = 1; i < chunk_outputs.size(); ++i) {
-        result = result + chunk_outputs[i];
-    }
-    return result;
+    auto weighted = down_bmm * routing_3d.to(down_bmm.dtype());
+    auto reduce_axis = ops::const_vec(op_ctx, std::vector<int64_t>{0});
+    auto reduced = std::make_shared<ov::op::v1::ReduceSum>(
+        weighted.output(), reduce_axis, false);
+    return Tensor(reduced, op_ctx);
 }
 
 // ===========================================================================

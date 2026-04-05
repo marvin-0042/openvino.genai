@@ -145,6 +145,7 @@ private:
     int32_t head_dim_;
     int32_t hidden_size_;
     int32_t rotary_ndims_;
+    int32_t sliding_window_;  // 0 = full attention (no window limit)
     bool is_full_attention_;
     bool k_eq_v_;
 
@@ -217,8 +218,6 @@ private:
 
 class Gemma4Experts : public Module {
 public:
-    static constexpr int32_t kChunkSize = 16;
-
     Gemma4Experts(BuilderContext& ctx, const std::string& name,
                   const Gemma4TextConfig& cfg, Module* parent);
 
@@ -230,15 +229,12 @@ private:
     int32_t moe_intermediate_size_;
     int32_t num_experts_;
     int32_t top_k_;
-    int32_t num_chunks_;
 
-    // Single registered parameter per weight (matches safetensors name)
     WeightParameter* gate_up_proj_param_ = nullptr;
     WeightParameter* down_proj_param_ = nullptr;
 
-    // Per-chunk tensor slices — populated by custom weight loaders
-    mutable std::vector<Tensor> gate_up_chunks_;
-    mutable std::vector<Tensor> down_chunks_;
+    const Tensor& gate_up_proj_weight() const { return gate_up_proj_param_->value(); }
+    const Tensor& down_proj_weight() const { return down_proj_param_->value(); }
 };
 
 // ---------------------------------------------------------------------------
