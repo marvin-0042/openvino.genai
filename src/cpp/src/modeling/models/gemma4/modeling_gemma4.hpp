@@ -229,12 +229,16 @@ private:
     int32_t moe_intermediate_size_;
     int32_t num_experts_;
     int32_t top_k_;
+    bool per_expert_format_ = false;  // true = per-expert 2D weights, false = fused 3D
 
+    // Fused format: single 3D tensors (original HF format)
     WeightParameter* gate_up_proj_param_ = nullptr;
     WeightParameter* down_proj_param_ = nullptr;
 
-    const Tensor& gate_up_proj_weight() const { return gate_up_proj_param_->value(); }
-    const Tensor& down_proj_weight() const { return down_proj_param_->value(); }
+    // Per-expert format: individual 2D weights (unfused for GPU int4 fusion)
+    std::vector<WeightParameter*> gate_params_;
+    std::vector<WeightParameter*> up_params_;
+    std::vector<WeightParameter*> down_params_;
 };
 
 // ---------------------------------------------------------------------------

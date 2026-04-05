@@ -96,8 +96,11 @@ Gemma4Config Gemma4Config::from_json_file(const std::filesystem::path& model_dir
     // Propagate tie_word_embeddings
     cfg.text.tie_word_embeddings = cfg.tie_word_embeddings;
 
-    // DEBUG: disable MoE temporarily
-    // cfg.text.enable_moe_block = false;
+    // Allow disabling MoE for memory-constrained GPUs (runs dense-only)
+    const char* disable_moe = std::getenv("OV_GENAI_DISABLE_MOE");
+    if (disable_moe && std::string(disable_moe) == "1") {
+        cfg.text.enable_moe_block = false;
+    }
 
     return cfg;
 }

@@ -305,11 +305,21 @@ Gemma4Experts::Gemma4Experts(BuilderContext& ctx, const std::string& name,
       moe_intermediate_size_(cfg.moe_intermediate_size),
       num_experts_(cfg.num_experts),
       top_k_(cfg.top_k_experts) {
-    // Expert weights: [E, 2*inter, H] and [E, H, inter] — total ~1.5GB per layer bf16.
-    // For 30 layers = 45GB bf16 — requires GPU with >48GB VRAM or pre-quantized model.
-    // The default weight loader handles quantization if OV_GENAI_INFLIGHT_QUANT is set.
+    // Register both fused 3D format (original HF) and per-expert 2D format (unfused).
+    // The weight loader will bind whichever format exists in the safetensors.
+    // Per-expert 2D weights enable GPU INT4 FullyConnected fusion (~6GB vs 45GB bf16).
+
+    // Fused format: experts.gate_up_proj [E, 2*inter, H], experts.down_proj [E, H, inter]
     gate_up_proj_param_ = &register_parameter("gate_up_proj");
     down_proj_param_ = &register_parameter("down_proj");
+
+    // Per-expert format: experts.{i}.gate_proj.weight [inter, H], etc.
+    for (int32_t e = 0; e < num_experts_; ++e) {
+        std::string ep = std::to_string(e);
+        gate_params_.push_back(&register_parameter(ep + ".gate_proj.weight"));
+        up_params_.push_back(&register_parameter(ep + ".up_proj.weight"));
+        down_params_.push_back(&register_parameter(ep + ".down_proj.weight"));
+    }
 }
 
 Tensor Gemma4Experts::forward(const Tensor& hidden_states,
@@ -335,16 +345,47 @@ Tensor Gemma4Experts::forward(const Tensor& hidden_states,
         zeros.output(), topk_indices.output(), topk_weights.output(), scatter_axis_node);
     Tensor routing(scatter, op_ctx);  // [T, E]
 
-    // Batched matmul over all experts
+    // Check which format is loaded (per-expert 2D or fused 3D)
+    bool use_per_expert = gate_params_[0]->is_bound();
+
+    if (use_per_expert) {
+        // Per-expert 2D format: each expert uses ops::linear (GPU INT4 FC fusion)
+        // Accumulate weighted expert outputs
+        Tensor result;
+        for (int32_t e = 0; e < num_experts_; ++e) {
+            size_t eu = static_cast<size_t>(e);
+            // Extract routing weight for this expert: routing[:, e] -> [T, 1]
+            auto w_e = ops::slice(routing, static_cast<int64_t>(e),
+                                  static_cast<int64_t>(e + 1), int64_t(1), int64_t(1));
+
+            // Expert MLP: gate + up -> gelu -> down
+            auto gate = ops::linear(hidden_states, gate_params_[eu]->value());
+            auto up = ops::linear(hidden_states, up_params_[eu]->value());
+            auto act = ops::nn::gelu(gate, true) * up;
+            auto down = ops::linear(act, down_params_[eu]->value());
+
+            // Weight by routing
+            auto weighted = down * w_e.to(down.dtype());
+
+            if (e == 0) {
+                result = weighted;
+            } else {
+                result = result + weighted;
+            }
+        }
+        return result;
+    }
+
+    // Fused 3D format: batched matmul over all experts
     auto perm = ops::const_vec(op_ctx, std::vector<int64_t>{1, 0});
     auto routing_t = Tensor(std::make_shared<ov::op::v1::Transpose>(routing.output(), perm), op_ctx);
-    auto routing_3d = routing_t.unsqueeze(-1);  // [E, T, 1]
+    auto routing_3d = routing_t.unsqueeze(-1);
 
-    auto flat_3d = hidden_states.unsqueeze(0);  // [1, T, H]
+    auto flat_3d = hidden_states.unsqueeze(0);
     auto tiled = ops::tensor::tile(flat_3d, {static_cast<int64_t>(num_experts_), 1, 1});
 
-    auto gate_up_w = gate_up_proj_weight();
-    auto down_w = down_proj_weight();
+    auto gate_up_w = gate_up_proj_param_->value();
+    auto down_w = down_proj_param_->value();
     auto tiled_cast = tiled.to(gate_up_w.dtype());
 
     auto gate_up_bmm = ops::matmul(tiled_cast, gate_up_w, false, true);
@@ -558,7 +599,7 @@ std::shared_ptr<ov::Model> create_gemma4_text_model(
 
     // Load weights
     weights::LoadOptions options;
-    options.allow_missing = false;
+    options.allow_missing = true;  // per-expert OR fused format — one set will be missing
     options.allow_unmatched = true;  // ignore vision weights
     options.report_missing = true;
     options.report_unmatched = false;
