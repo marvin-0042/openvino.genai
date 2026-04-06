@@ -189,56 +189,50 @@ private:
 // Gemma4Router
 // ---------------------------------------------------------------------------
 
-class Gemma4Router : public Module {
+// Gemma4MoEBlock — combined router + experts, uses fused int4 kernel
+// NOT a Module subclass — parameters are registered on the parent DecoderLayer
+// to avoid empty-name path issues.
+class Gemma4MoEBlock {
 public:
-    Gemma4Router(BuilderContext& ctx, const std::string& name,
-                 const Gemma4TextConfig& cfg, Module* parent);
+    Gemma4MoEBlock(BuilderContext& ctx, const Gemma4TextConfig& cfg,
+                   Module* parent_layer);
 
-    std::pair<Tensor, Tensor> forward(const Tensor& hidden_states) const;
-
-private:
-    int32_t hidden_size_;
-    int32_t num_experts_;
-    int32_t top_k_;
-    float rms_norm_eps_;
-    float scalar_root_size_;
-
-    WeightParameter* proj_param_ = nullptr;
-    WeightParameter* scale_param_ = nullptr;
-    WeightParameter* per_expert_scale_param_ = nullptr;
-
-    const Tensor& proj_weight() const { return proj_param_->value(); }
-    const Tensor& scale() const { return scale_param_->value(); }
-    const Tensor& per_expert_scale() const { return per_expert_scale_param_->value(); }
-};
-
-// ---------------------------------------------------------------------------
-// Gemma4Experts
-// ---------------------------------------------------------------------------
-
-class Gemma4Experts : public Module {
-public:
-    Gemma4Experts(BuilderContext& ctx, const std::string& name,
-                  const Gemma4TextConfig& cfg, Module* parent);
-
-    Tensor forward(const Tensor& hidden_states, const Tensor& topk_indices,
-                   const Tensor& topk_weights) const;
+    // hidden_states: [B*S, H] (flattened)
+    Tensor forward(const Tensor& hidden_states) const;
 
 private:
     int32_t hidden_size_;
     int32_t moe_intermediate_size_;
     int32_t num_experts_;
     int32_t top_k_;
-    bool per_expert_format_ = false;  // true = per-expert 2D weights, false = fused 3D
+    float rms_norm_eps_;
+    float scalar_root_size_;
 
-    // Fused format: single 3D tensors (original HF format)
-    WeightParameter* gate_up_proj_param_ = nullptr;
-    WeightParameter* down_proj_param_ = nullptr;
+    // Router weights
+    WeightParameter* router_proj_param_ = nullptr;   // "router.proj.weight" [E, H]
+    WeightParameter* router_scale_param_ = nullptr;   // "router.scale" [H]
+    WeightParameter* per_expert_scale_param_ = nullptr; // "router.per_expert_scale" [E]
 
-    // Per-expert format: individual 2D weights (unfused for GPU int4 fusion)
-    std::vector<WeightParameter*> gate_params_;
-    std::vector<WeightParameter*> up_params_;
-    std::vector<WeightParameter*> down_params_;
+    // Expert weights — fused 3D from HF, split+quantized at load time
+    WeightParameter* experts_gate_up_param_ = nullptr;  // "experts.gate_up_proj"
+    WeightParameter* experts_down_param_ = nullptr;      // "experts.down_proj"
+
+    // Quantized expert weight storage (populated by custom weight loaders)
+    std::optional<Tensor> gate_weight_, gate_scales_, gate_zps_;
+    std::optional<Tensor> up_weight_, up_scales_, up_zps_;
+    std::optional<Tensor> down_scales_, down_zps_;
+
+    BuilderContext* ctx_;
+
+    bool can_use_fused_path() const;
+    size_t infer_group_size() const;
+    Tensor routed_fused(const Tensor& flat_f32) const;
+    Tensor routed_fallback(const Tensor& flat_f32) const;
+
+    const Tensor& router_proj_weight() const { return router_proj_param_->value(); }
+    const Tensor& router_scale() const { return router_scale_param_->value(); }
+    const Tensor& per_expert_scale() const { return per_expert_scale_param_->value(); }
+    const Tensor& down_expert_weights() const { return experts_down_param_->value(); }
 };
 
 // ---------------------------------------------------------------------------
@@ -268,9 +262,8 @@ private:
     Gemma4RMSNorm post_feedforward_layernorm_;
 
     std::unique_ptr<Gemma4RMSNorm> post_feedforward_layernorm_1_;
-    std::unique_ptr<Gemma4Router> router_;
+    std::unique_ptr<Gemma4MoEBlock> moe_block_;
     std::unique_ptr<Gemma4RMSNorm> pre_feedforward_layernorm_2_;
-    std::unique_ptr<Gemma4Experts> experts_;
     std::unique_ptr<Gemma4RMSNorm> post_feedforward_layernorm_2_;
 
     WeightParameter* layer_scalar_param_ = nullptr;
