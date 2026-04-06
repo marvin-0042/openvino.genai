@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <openvino/opsets/opset13.hpp>
+#include <ov_ops/rms.hpp>
 
 #include "modeling/ops/kv_cache.hpp"
 #include "modeling/ops/llm.hpp"
@@ -121,18 +122,24 @@ Gemma4RMSNorm::Gemma4RMSNorm(BuilderContext& ctx, const std::string& name,
 }
 
 Tensor Gemma4RMSNorm::forward(const Tensor& x) const {
-    if (with_scale_) {
-        // Ensure weight dtype matches input to avoid bf16 * f32 mismatch
-        auto w = weight().to(x.dtype());
-        return ops::rms(x, w, eps_);
-    }
-    // No-scale variant: just normalize without weight
     auto x_f32 = x.to(ov::element::f32);
-    auto mean_sq = ops::reduce_mean(x_f32 * x_f32, -1, true);
-    auto eps_t = Tensor(ops::const_scalar(x.context(), eps_), x.context());
-    auto rsqrt = (mean_sq + eps_t).rsqrt();
-    auto normed = x_f32 * rsqrt;
-    return normed.to(x.dtype());
+    Tensor gamma_f32;
+    if (with_scale_) {
+        gamma_f32 = weight().to(ov::element::f32);
+    } else {
+        auto ps = x.output().get_partial_shape();
+        auto rank = ps.rank();
+        OPENVINO_ASSERT(rank.is_static() && rank.get_length() > 0);
+        auto dim = static_cast<size_t>(ps[rank.get_length() - 1].get_length());
+        ov::Tensor ones_ov(ov::element::f32, {dim});
+        std::fill_n(ones_ov.data<float>(), dim, 1.0f);
+        gamma_f32 = ops::constant(ones_ov, x.context());
+    }
+    // Use ov::op::internal::RMS fused op — single GPU kernel instead of 6+ ops.
+    // For CPU fallback (ULT), the CPU plugin also has an RMS kernel.
+    auto rms_node = std::make_shared<ov::op::internal::RMS>(
+        x_f32.output(), gamma_f32.output(), static_cast<double>(eps_), x.dtype());
+    return Tensor(rms_node->output(0), x.context());
 }
 
 // ===========================================================================
@@ -190,35 +197,24 @@ Tensor Gemma4Attention::forward(const Tensor& hidden_states,
 
     // 5. V projection (or reuse K for K=V sharing)
     Tensor v_heads;
+    // V-norm helper: RMSNorm without learned weight, using fused RMS op with ones
+    auto apply_v_norm = [&](const Tensor& v_pre) -> Tensor {
+        // Use ops::rms with ones weight for v_norm (no learned weight).
+        // The GPU optimizer fuses this pattern; CPU uses decomposed ops.
+        ov::Tensor ones_ov(ov::element::f32, {static_cast<size_t>(head_dim_)});
+        std::fill_n(ones_ov.data<float>(), head_dim_, 1.0f);
+        auto ones_t = ops::constant(ones_ov, ctx_ptr).to(v_pre.dtype());
+        return ops::rms(v_pre, ones_t, v_norm_eps_);
+    };
+
     if (k_eq_v_) {
-        // V = K (before RoPE was applied, use the normed k_heads before rope)
-        // Actually K=V means V reuses the k_proj output, then applies v_norm
-        // Re-read: in HF code, when k_eq_v, value_states = key_states (the projected k)
-        // v_norm is applied to it. But key_states already went through k_norm + rope.
-        // Let's re-examine: HF does k_proj -> reshape -> k_norm -> rope -> cache
-        // For v: value_states = key_states (after k_proj, before k_norm)
-        // Then v_norm(value_states). Let me re-check...
-        // Actually: key_states = k_proj(x); if v_proj is None: value_states = key_states
-        // Then: key_states = k_norm(key_states); key_states = apply_rope(key_states)
-        //        value_states = v_norm(value_states)
-        // So V uses k_proj output BEFORE k_norm and BEFORE rope.
-        // We need the pre-norm, pre-rope k.
+        // V = k_proj output (before k_norm/RoPE), then apply v_norm
         auto v_pre = k.reshape({0, 0, num_kv_heads_, head_dim_}).permute({0, 2, 1, 3});
-        // v_norm: no weight, just normalize
-        auto v_f32 = v_pre.to(ov::element::f32);
-        auto v_mean_sq = ops::reduce_mean(v_f32 * v_f32, -1, true);
-        auto eps_t = Tensor(ops::const_scalar(ctx_ptr, v_norm_eps_), ctx_ptr);
-        auto v_rsqrt = (v_mean_sq + eps_t).rsqrt();
-        v_heads = (v_f32 * v_rsqrt).to(v_pre.dtype());
+        v_heads = apply_v_norm(v_pre);
     } else {
         auto v = ops::linear(hidden_states, v_proj_weight());
         auto v_pre = v.reshape({0, 0, num_kv_heads_, head_dim_}).permute({0, 2, 1, 3});
-        // v_norm: no weight, just normalize
-        auto v_f32 = v_pre.to(ov::element::f32);
-        auto v_mean_sq = ops::reduce_mean(v_f32 * v_f32, -1, true);
-        auto eps_t = Tensor(ops::const_scalar(ctx_ptr, v_norm_eps_), ctx_ptr);
-        auto v_rsqrt = (v_mean_sq + eps_t).rsqrt();
-        v_heads = (v_f32 * v_rsqrt).to(v_pre.dtype());
+        v_heads = apply_v_norm(v_pre);
     }
 
     // 6. KV cache
@@ -435,17 +431,22 @@ size_t Gemma4MoEBlock::infer_group_size() const {
     return 128;
 }
 
-Tensor Gemma4MoEBlock::routed_fused(const Tensor& flat_f32) const {
-    // Pre-transform input for Gemma 4's custom routing:
-    // The kernel computes: router = matmul(input, gate_weight^T) → softmax → topk
-    // We need:             router = matmul(RMSNorm(x)*scale*root_size, proj_weight^T)
-    // So pass pre-transformed input as hidden_states:
-    auto x = flat_f32;
-    auto mean_sq = ops::reduce_mean(x * x, -1, true);
-    auto eps_t = Tensor(ops::const_scalar(x.context(), rms_norm_eps_), x.context());
-    auto normed = x * (mean_sq + eps_t).rsqrt();
+// Helper: pre-transform input for Gemma 4 router (RMSNorm + scale + root_size)
+Tensor Gemma4MoEBlock::router_pre_transform(const Tensor& x) const {
+    // Fused RMS op with ones gamma (no learned weight)
+    ov::Tensor ones_ov(ov::element::f32, {static_cast<size_t>(hidden_size_)});
+    std::fill_n(ones_ov.data<float>(), hidden_size_, 1.0f);
+    auto ones_t = ops::constant(ones_ov, x.context());
+    auto x_f32 = x.to(ov::element::f32);
+    auto rms_node = std::make_shared<ov::op::internal::RMS>(
+        x_f32.output(), ones_t.output(), static_cast<double>(rms_norm_eps_), ov::element::f32);
+    Tensor normed(rms_node->output(0), x.context());
     auto root_t = Tensor(ops::const_scalar(x.context(), scalar_root_size_), x.context());
-    auto transformed = normed * router_scale().to(ov::element::f32) * root_t;
+    return normed * router_scale().to(ov::element::f32) * root_t;
+}
+
+Tensor Gemma4MoEBlock::routed_fused(const Tensor& flat_f32) const {
+    auto transformed = router_pre_transform(flat_f32);
 
     // The fused kernel uses SiLU activation (hardcoded).
     // Gemma 4 uses GELU — this is a known approximation.
@@ -463,14 +464,8 @@ Tensor Gemma4MoEBlock::routed_fused(const Tensor& flat_f32) const {
 Tensor Gemma4MoEBlock::routed_fallback(const Tensor& flat_f32) const {
     auto* op_ctx = flat_f32.context();
 
-    // Full custom routing
-    auto x = flat_f32;
-    auto mean_sq = ops::reduce_mean(x * x, -1, true);
-    auto eps_t = Tensor(ops::const_scalar(op_ctx, rms_norm_eps_), op_ctx);
-    auto normed = x * (mean_sq + eps_t).rsqrt();
-    auto root_t = Tensor(ops::const_scalar(op_ctx, scalar_root_size_), op_ctx);
-    normed = normed * router_scale().to(ov::element::f32) * root_t;
-
+    // Full custom routing using fused RMS norm
+    auto normed = router_pre_transform(flat_f32);
     auto logits = ops::linear(normed, router_proj_weight().to(ov::element::f32));
     auto scores = logits.softmax(1);
 

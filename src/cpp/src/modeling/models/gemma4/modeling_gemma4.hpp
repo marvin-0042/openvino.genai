@@ -232,6 +232,7 @@ private:
 
     bool can_use_fused_path() const;
     size_t infer_group_size() const;
+    Tensor router_pre_transform(const Tensor& x) const;
     Tensor routed_fused(const Tensor& flat_f32) const;
     Tensor routed_fallback(const Tensor& flat_f32) const;
 
