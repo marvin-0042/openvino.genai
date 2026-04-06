@@ -168,7 +168,7 @@ TEST(Gemma4Dummy, BuildsAndRuns) {
 
     // Compile on CPU for test
     ov::Core core;
-    auto compiled = core.compile_model(ov_model, "CPU");
+    auto compiled = core.compile_model(ov_model, "GPU");
     auto request = compiled.create_infer_request();
 
     // Set inputs
@@ -242,7 +242,7 @@ TEST(Gemma4Dummy, NoMoE) {
     auto ov_model = ctx.build_model({logits.output()});
 
     ov::Core core;
-    auto compiled = core.compile_model(ov_model, "CPU");
+    auto compiled = core.compile_model(ov_model, "GPU");
     auto request = compiled.create_infer_request();
 
     ov::Tensor input_ids_t(ov::element::i64, {kBatch, kSeqLen});
