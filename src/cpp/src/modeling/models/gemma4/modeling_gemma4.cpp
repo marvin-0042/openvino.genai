@@ -285,10 +285,53 @@ Tensor Gemma4Attention::forward(const Tensor& hidden_states,
 
 Gemma4MLP::Gemma4MLP(BuilderContext& ctx, const std::string& name,
                        const Gemma4TextConfig& cfg, Module* parent)
-    : Module(name, ctx, parent) {
+    : Module(name, ctx, parent),
+      intermediate_size_padded_(((cfg.intermediate_size + 127) / 128) * 128) {
     gate_proj_param_ = &register_parameter("gate_proj.weight");
     up_proj_param_ = &register_parameter("up_proj.weight");
     down_proj_param_ = &register_parameter("down_proj.weight");
+
+    // Pad weights when intermediate_size is not 128-aligned.
+    // Without padding, oneDNN u4 GEMV hits a catastrophically slow fallback
+    // (K=2112, 2112%128=64 → ~100x penalty, 1 GB/s vs 77 GB/s).
+    // Pad gate/up out-dim and down in-dim to next 128-multiple.
+    // Correctness: GELU(0)*0=0, down zero-columns × zero-activations = 0.
+    if (cfg.intermediate_size != intermediate_size_padded_) {
+        const auto padded = static_cast<size_t>(intermediate_size_padded_);
+
+        // gate_proj [I, H] → [I_padded, H]: pad dim=0
+        gate_proj_param_->set_weight_loader(
+            [padded](WeightParameter& param, weights::WeightSource& source,
+                     weights::WeightFinalizer& finalizer, const std::string& weight_name,
+                     const std::optional<int>&) {
+                ov::Tensor padded_w = pad_tensor_dim(source.get_tensor(weight_name), 0, padded);
+                InMemoryWeightSource mem;
+                mem.add(weight_name, padded_w);
+                param.bind(finalizer.finalize(weight_name, mem, *param.context()).primary);
+            });
+
+        // up_proj [I, H] → [I_padded, H]: pad dim=0
+        up_proj_param_->set_weight_loader(
+            [padded](WeightParameter& param, weights::WeightSource& source,
+                     weights::WeightFinalizer& finalizer, const std::string& weight_name,
+                     const std::optional<int>&) {
+                ov::Tensor padded_w = pad_tensor_dim(source.get_tensor(weight_name), 0, padded);
+                InMemoryWeightSource mem;
+                mem.add(weight_name, padded_w);
+                param.bind(finalizer.finalize(weight_name, mem, *param.context()).primary);
+            });
+
+        // down_proj [H, I] → [H, I_padded]: pad dim=1
+        down_proj_param_->set_weight_loader(
+            [padded](WeightParameter& param, weights::WeightSource& source,
+                     weights::WeightFinalizer& finalizer, const std::string& weight_name,
+                     const std::optional<int>&) {
+                ov::Tensor padded_w = pad_tensor_dim(source.get_tensor(weight_name), 1, padded);
+                InMemoryWeightSource mem;
+                mem.add(weight_name, padded_w);
+                param.bind(finalizer.finalize(weight_name, mem, *param.context()).primary);
+            });
+    }
 }
 
 Tensor Gemma4MLP::forward(const Tensor& x) const {

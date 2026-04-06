@@ -176,6 +176,8 @@ public:
     Tensor forward(const Tensor& x) const;
 
 private:
+    int32_t intermediate_size_padded_;  // 128-aligned for oneDNN u4 GEMV
+
     WeightParameter* gate_proj_param_ = nullptr;
     WeightParameter* up_proj_param_ = nullptr;
     WeightParameter* down_proj_param_ = nullptr;
