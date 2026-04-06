@@ -202,7 +202,8 @@ public:
 
 private:
     int32_t hidden_size_;
-    int32_t moe_intermediate_size_;
+    int32_t moe_intermediate_size_;       // original (704)
+    int32_t moe_intermediate_size_padded_; // padded to 128-aligned (768)
     int32_t num_experts_;
     int32_t top_k_;
     float rms_norm_eps_;
@@ -218,9 +219,14 @@ private:
     WeightParameter* experts_down_param_ = nullptr;      // "experts.down_proj"
 
     // Quantized expert weight storage (populated by custom weight loaders)
+    // Fused path: int4 packed 4D weights from split+pad+quantize
     std::optional<Tensor> gate_weight_, gate_scales_, gate_zps_;
     std::optional<Tensor> up_weight_, up_scales_, up_zps_;
     std::optional<Tensor> down_scales_, down_zps_;
+
+    // Fallback path: original unsplit bf16 constant (no padding)
+    std::optional<Tensor> fallback_gate_up_const_;
+    std::optional<Tensor> fallback_down_const_;
 
     BuilderContext* ctx_;
 

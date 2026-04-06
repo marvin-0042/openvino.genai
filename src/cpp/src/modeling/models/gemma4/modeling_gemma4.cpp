@@ -58,6 +58,39 @@ std::pair<ov::Tensor, ov::Tensor> split_tensor_on_dim(const ov::Tensor& tensor, 
     return {first, second};
 }
 
+// Pad a 3D tensor along a given dimension with zeros to reach target size.
+ov::Tensor pad_tensor_dim(const ov::Tensor& tensor, size_t dim, size_t target_size) {
+    auto shape = tensor.get_shape();
+    if (shape[dim] >= target_size) return tensor;  // no padding needed
+
+    auto elem_type = tensor.get_element_type();
+    auto elem_size = elem_type.size();
+    ov::Shape padded_shape = shape;
+    padded_shape[dim] = target_size;
+
+    ov::Tensor padded(elem_type, padded_shape);
+    // Zero-fill entire tensor
+    std::memset(padded.data(), 0, padded.get_byte_size());
+
+    // Copy original data — iterate over outer dims, copy each slice
+    size_t outer = 1;
+    for (size_t i = 0; i < dim; ++i) outer *= shape[i];
+    size_t orig_inner = shape[dim];
+    size_t trail = 1;
+    for (size_t i = dim + 1; i < shape.size(); ++i) trail *= shape[i];
+
+    size_t orig_stride = orig_inner * trail * elem_size;
+    size_t padded_stride = target_size * trail * elem_size;
+    size_t copy_bytes = orig_inner * trail * elem_size;
+
+    const uint8_t* src = static_cast<const uint8_t*>(tensor.data());
+    uint8_t* dst = static_cast<uint8_t*>(padded.data());
+    for (size_t o = 0; o < outer; ++o) {
+        std::memcpy(dst + o * padded_stride, src + o * orig_stride, copy_bytes);
+    }
+    return padded;
+}
+
 class InMemoryWeightSource : public weights::WeightSource {
 public:
     void add(const std::string& name, ov::Tensor tensor) { tensors_[name] = std::move(tensor); }
@@ -278,6 +311,7 @@ Gemma4MoEBlock::Gemma4MoEBlock(BuilderContext& ctx, const Gemma4TextConfig& cfg,
                                  Module* parent_layer)
     : hidden_size_(cfg.hidden_size),
       moe_intermediate_size_(cfg.moe_intermediate_size),
+      moe_intermediate_size_padded_(((cfg.moe_intermediate_size + 127) / 128) * 128),
       num_experts_(cfg.num_experts),
       top_k_(cfg.top_k_experts),
       rms_norm_eps_(cfg.rms_norm_eps),
@@ -298,11 +332,18 @@ Gemma4MoEBlock::Gemma4MoEBlock(BuilderContext& ctx, const Gemma4TextConfig& cfg,
                const std::optional<int>& /*shard_id*/) {
             const ov::Tensor& fused = source.get_tensor(weight_name);
 
+            // Save original for fallback path (bf16 batched matmul, no padding needed)
+            fallback_gate_up_const_ = ops::constant(fused, param.context());
+
             // Split [E, 2*I, H] → gate [E, I, H] + up [E, I, H]
             auto [gate_tensor, up_tensor] = split_tensor_on_dim(fused, 1);
 
-            // Fold per_expert_scale into gate/up is NOT needed here —
-            // per_expert_scale is folded into down_proj instead (TRT-LLM trick).
+            // Pad gate/up from [E, I, H] to [E, I_padded, H] for 128-alignment
+            // Extra rows are zeros → produce zero activations, paired with zero
+            // columns in padded down_proj → no effect on output.
+            size_t padded = static_cast<size_t>(moe_intermediate_size_padded_);
+            gate_tensor = pad_tensor_dim(gate_tensor, 1, padded);
+            up_tensor = pad_tensor_dim(up_tensor, 1, padded);
 
             // Quantize each half independently via finalizer
             // Synthetic names must match ".mlp.experts." pattern for is_moe_weight()
@@ -349,25 +390,14 @@ Gemma4MoEBlock::Gemma4MoEBlock(BuilderContext& ctx, const Gemma4TextConfig& cfg,
             auto pos = scale_key.find("experts.down_proj");
             scale_key.replace(pos, 17, "router.per_expert_scale");
 
-            ov::Tensor down_tensor = down_raw;  // may need to copy if folding
-            if (source.has(scale_key)) {
-                const ov::Tensor& pes = source.get_tensor(scale_key);
-                // down_raw: [E, H, inter] bf16, pes: [E] bf16
-                auto shape = down_raw.get_shape();
-                size_t E = shape[0], H = shape[1], I = shape[2];
-                // Copy and scale
-                down_tensor = ov::Tensor(down_raw.get_element_type(), shape);
-                auto elem_size = down_raw.get_element_type().size();
-                size_t expert_bytes = H * I * elem_size;
-                const auto* src = static_cast<const uint8_t*>(down_raw.data());
-                auto* dst = static_cast<uint8_t*>(down_tensor.data());
-                // For bf16: scale each expert's down_proj by per_expert_scale[e]
-                // bf16 scaling requires conversion — for simplicity, just copy as-is
-                // and accept the approximation. The proper fix would convert to f32,
-                // scale, convert back. For now, skip folding and handle at runtime.
-                std::memcpy(dst, src, E * expert_bytes);
-                // TODO: implement proper bf16 scaling for per_expert_scale folding
-            }
+            // Save original for fallback path
+            fallback_down_const_ = ops::constant(down_raw, param.context());
+
+            // Pad down_proj from [E, H, inter] to [E, H, inter_padded]
+            size_t padded = static_cast<size_t>(moe_intermediate_size_padded_);
+            ov::Tensor down_tensor = pad_tensor_dim(down_raw, 2, padded);
+
+            // TODO: fold per_expert_scale into down_proj weights for exact fused-kernel results
 
             // Match ".mlp.experts." pattern for is_moe_weight()
             std::string down_name = weight_name;
@@ -426,7 +456,7 @@ Tensor Gemma4MoEBlock::routed_fused(const Tensor& flat_f32) const {
         *gate_weight_, *gate_scales_, *gate_zps_,
         *up_weight_, *up_scales_, *up_zps_,
         down_expert_weights(), *down_scales_, *down_zps_,
-        hidden_size_, moe_intermediate_size_, num_experts_, top_k_,
+        hidden_size_, moe_intermediate_size_padded_, num_experts_, top_k_,
         infer_group_size(), ov::element::f16);
 }
 
@@ -478,8 +508,11 @@ Tensor Gemma4MoEBlock::routed_fallback(const Tensor& flat_f32) const {
     auto routing_3d = Tensor(std::make_shared<ov::op::v1::Transpose>(routing.output(), perm), op_ctx).unsqueeze(-1);
 
     auto tiled = ops::tensor::tile(flat_f32.unsqueeze(0), {static_cast<int64_t>(num_experts_), 1, 1});
-    auto gate_up_w = experts_gate_up_param_->value();
-    auto down_w = experts_down_param_->value();
+    // Use original unpadded weights for fallback (bf16 matmul has no alignment constraint)
+    OPENVINO_ASSERT(fallback_gate_up_const_.has_value() && fallback_down_const_.has_value(),
+                    "Fallback MoE constants not available");
+    auto gate_up_w = *fallback_gate_up_const_;
+    auto down_w = *fallback_down_const_;
     tiled = tiled.to(gate_up_w.dtype());
 
     auto gu = ops::matmul(tiled, gate_up_w, false, true);
@@ -496,7 +529,17 @@ Tensor Gemma4MoEBlock::routed_fallback(const Tensor& flat_f32) const {
 
 Tensor Gemma4MoEBlock::forward(const Tensor& hidden_states) const {
     auto flat = hidden_states.to(ov::element::f32);
-    return can_use_fused_path() ? routed_fused(flat) : routed_fallback(flat);
+    bool fused = can_use_fused_path();
+    std::cout << "[Gemma4 MoE] " << (fused ? "FUSED" : "FALLBACK") << " path" << std::endl;
+    if (!fused) {
+        // Debug: show why fused path failed
+        std::cout << "  gate_weight: " << gate_weight_.has_value()
+                  << " gate_scales: " << gate_scales_.has_value()
+                  << " gate_zps: " << gate_zps_.has_value() << std::endl;
+        if (gate_weight_.has_value())
+            std::cout << "  gate_rank: " << gate_weight_->output().get_shape().size() << std::endl;
+    }
+    return fused ? routed_fused(flat) : routed_fallback(flat);
 }
 
 // ===========================================================================
