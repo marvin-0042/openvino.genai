@@ -422,27 +422,38 @@ Tensor sdpa(const Tensor& q,
             int64_t softmax_axis,
             const Tensor* mask,
             bool causal,
-            const OpPolicy* policy) {
+            const OpPolicy* policy,
+            int32_t sliding_window) {
     (void)policy;
     (void)softmax_axis;  // Native SDPA handles this internally
 
     auto* ctx = q.context();
-    
+
     // Create scale constant - this is critical for NPU compatibility
     // The scale is typically 1/sqrt(head_dim)
     auto scale_const = std::make_shared<ov::op::v0::Constant>(
         ov::element::f32, ov::Shape{}, std::vector<float>{scale});
 
     // Use native ScaledDotProductAttention for optimal GPU performance
+    std::shared_ptr<ov::op::v13::ScaledDotProductAttention> sdpa_node;
     if (mask) {
-        auto sdpa_node = std::make_shared<ov::op::v13::ScaledDotProductAttention>(
+        sdpa_node = std::make_shared<ov::op::v13::ScaledDotProductAttention>(
             q.output(), k.output(), v.output(), mask->output(), scale_const, causal);
-        return Tensor(sdpa_node, ctx);
     } else {
-        auto sdpa_node = std::make_shared<ov::op::v13::ScaledDotProductAttention>(
+        sdpa_node = std::make_shared<ov::op::v13::ScaledDotProductAttention>(
             q.output(), k.output(), v.output(), scale_const, causal);
-        return Tensor(sdpa_node, ctx);
     }
+
+    // Stash sliding-window intent in rt_info so the genai-side PA post-processor
+    // (apply_paged_attention_transformations) can patch the corresponding
+    // PagedAttentionExtension's `sliding_window` Constant input (index 10) after
+    // SDPAToPagedAttention runs. Without this, SDPAToPagedAttention only
+    // recognizes Phi-3 / GPT-OSS SWA mask patterns and defaults Gemma-4's SWA
+    // layers to sliding_window=0 (full causal attention).
+    if (sliding_window > 0) {
+        sdpa_node->get_rt_info()["sliding_window"] = sliding_window;
+    }
+    return Tensor(sdpa_node, ctx);
 }
 
 }  // namespace llm
