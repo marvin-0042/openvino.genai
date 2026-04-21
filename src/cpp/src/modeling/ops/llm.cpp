@@ -9,6 +9,7 @@
 #include <openvino/opsets/opset13.hpp>
 #include <openvino/core/except.hpp>
 #include <ov_ops/rotary_positional_embeddings.hpp>
+#include <transformations/rt_info/keep_const_precision.hpp>
 
 #include "modeling/ops/ops.hpp"
 #include "modeling/ops/shape.hpp"
@@ -33,6 +34,14 @@ std::pair<Tensor, Tensor> rope_cos_sin(const Tensor& positions,
     }
 
     auto inv_freq_const = const_vec(ctx, inv_freq);
+    // Keep inv_freq Constant in f32 during GPU ConvertPrecision.
+    // f16 ULP on inv_freq (~5e-4 near 1.0) combined with large positions (~2000)
+    // produces ~1 rad error in pos × inv_freq, scrambling cos/sin at long
+    // contexts. Evidence: freqs[1]@pos=2000 was 1894.531 (=2000×f16(0.9476))
+    // without this mark, becomes 1894.927 (=f64-exact) with it. The
+    // MarkRopeInputsToKeepInMixedPrecision pass on the CPU plugin skips
+    // Constants by design, so the inv_freq Constant needs its own marker.
+    ov::enable_keep_const_precision(inv_freq_const.get_node_shared_ptr());
     auto inv_freq_shape =
         const_vec(ctx, std::vector<int64_t>{1, 1, static_cast<int64_t>(half_dim)});
     Tensor inv_freq_tensor(inv_freq_const, ctx);
