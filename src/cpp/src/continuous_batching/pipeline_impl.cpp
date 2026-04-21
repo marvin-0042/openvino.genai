@@ -14,6 +14,9 @@
 
 #include "openvino/genai/text_streamer.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/paged_attention.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
 #include "continuous_batching/pipeline_impl.hpp"
 #include "utils.hpp"
 #include "continuous_batching/paged_attention_transformations.hpp"
@@ -78,7 +81,60 @@ ContinuousBatchingPipeline::ContinuousBatchingImpl::ContinuousBatchingImpl(
     bool allow_cache_rotation = scheduler_config.cache_eviction_config.apply_rotation;
     bool allow_xattention = scheduler_config.use_sparse_attention && scheduler_config.sparse_attention_config.mode == SparseAttentionMode::XATTENTION;
     bool allow_score_aggregation = true;
+
+    // --- SWA sliding_window patch (Gemma-4 BUG B root-cause fix) ---
+    // SDPAToPagedAttention only detects Phi-3 / GPT-OSS sliding-window mask
+    // patterns. Gemma-4's SWA mask uses Range + GreaterEqual + Where, which
+    // matches neither, so the pass defaults PA's input-10 sliding_window
+    // Constant to 0 — making SWA layers silently run full-causal attention
+    // at prompts > window. We capture per-layer sliding_window intent from
+    // the modeling code's v13::SDPA rt_info BEFORE the pass destroys those
+    // nodes, then rewrite PA's input-10 Constant AFTER.
+    std::vector<int32_t> per_layer_sliding_window;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (std::dynamic_pointer_cast<ov::op::v13::ScaledDotProductAttention>(op)) {
+            const auto& rt = op->get_rt_info();
+            int32_t window = 0;
+            auto it = rt.find("sliding_window");
+            if (it != rt.end()) {
+                window = it->second.as<int32_t>();
+            }
+            per_layer_sliding_window.push_back(window);
+        }
+    }
+    std::cerr << "[CB PA Patch] Collected sliding_window intent for "
+              << per_layer_sliding_window.size() << " SDPA layers." << std::endl;
+
     ov::pass::SDPAToPagedAttention(is_need_per_layer_cache_control, is_need_per_layer_cache_control, allow_score_aggregation, allow_cache_rotation, allow_xattention).run_on_model(model);
+
+    {
+        std::vector<std::shared_ptr<ov::Node>> pa_nodes_ordered;
+        for (const auto& op : model->get_ordered_ops()) {
+            if (std::dynamic_pointer_cast<ov::op::PagedAttentionExtension>(op)) {
+                pa_nodes_ordered.push_back(op);
+            }
+        }
+        OPENVINO_ASSERT(
+            pa_nodes_ordered.size() == per_layer_sliding_window.size(),
+            "Mismatch between collected v13::SDPA count (", per_layer_sliding_window.size(),
+            ") and PagedAttention count after rewrite (", pa_nodes_ordered.size(), ").");
+
+        size_t patched = 0;
+        for (size_t i = 0; i < pa_nodes_ordered.size(); ++i) {
+            const int32_t window = per_layer_sliding_window[i];
+            if (window <= 0) continue;
+            auto& pa = pa_nodes_ordered[i];
+            const size_t kSlidingWindowInputIdx = 10;
+            OPENVINO_ASSERT(pa->get_input_size() > kSlidingWindowInputIdx);
+            auto new_const = ov::op::v0::Constant::create(
+                ov::element::i32, ov::Shape{}, std::vector<int32_t>{window});
+            pa->input(kSlidingWindowInputIdx).replace_source_output(new_const->output(0));
+            ++patched;
+        }
+        std::cerr << "[CB PA Patch] Rewrote PA sliding_window on " << patched
+                  << " / " << pa_nodes_ordered.size() << " layers." << std::endl;
+    }
+
     utils::apply_gather_before_matmul_transformation(model);
 
     initialize_pipeline(model, scheduler_config, device, properties);

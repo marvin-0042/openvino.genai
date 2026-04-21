@@ -55,7 +55,8 @@ Tensor sdpa(const Tensor& q,
             int64_t softmax_axis,
             const Tensor* mask = nullptr,
             bool causal = false,
-            const OpPolicy* policy = nullptr);
+            const OpPolicy* policy = nullptr,
+            int32_t sliding_window = 0);
 
 }  // namespace llm
 }  // namespace ops

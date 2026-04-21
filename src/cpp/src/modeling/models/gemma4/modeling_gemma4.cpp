@@ -189,11 +189,15 @@ Tensor Gemma4Attention::forward(const Tensor& hidden_states,
     q_heads = q_norm_.forward(q_heads);
     k_heads = k_norm_.forward(k_heads);
 
-    // 4. Apply RoPE (with partial rotary for full-attention layers)
+    // 4. Apply RoPE. Pass head_dim as rotary_ndims so rotate_half splits at head_dim/2
+    //    and the pair is (x[i], x[i+head_dim/2]), matching HF. Model-level code has
+    //    already padded cos/sin to head_dim/2 with identity for nope positions, so
+    //    nope dims pass through unchanged via cos=1/sin=0 multiplication.
+    //    Sliding layers have rotary_ndims_ == head_dim_ already, so this is a no-op there.
     auto q_rot = ops::llm::apply_rope(q_heads, rope_cos, rope_sin,
-                                       rotary_ndims_, policy, head_dim_);
+                                       head_dim_, policy, head_dim_);
     auto k_rot = ops::llm::apply_rope(k_heads, rope_cos, rope_sin,
-                                       rotary_ndims_, policy, head_dim_);
+                                       head_dim_, policy, head_dim_);
 
     // 5. V projection (or reuse K for K=V sharing)
     Tensor v_heads;
@@ -271,7 +275,8 @@ Tensor Gemma4Attention::forward(const Tensor& hidden_states,
     }
 
     auto attn_out = ops::llm::sdpa(q_rot, k_expanded, v_expanded,
-                                    1.0f, 3, &mask, false, policy);
+                                    1.0f, 3, &mask, false, policy,
+                                    sliding_window_);
 
     // 9. Merge heads and output projection
     const int64_t attn_out_dim = static_cast<int64_t>(num_heads_) * head_dim_;
@@ -696,18 +701,41 @@ Tensor Gemma4Model::forward(const Tensor& input_ids, const Tensor& position_ids,
         auto rotary_ndims_i = cfg_.layer_rotary_ndims(i);
         auto rope_theta_i = cfg_.layer_rope_theta(i);
 
-        // For partial rotary (full-attention layers):
-        // HF computes inv_freq = 1/(theta^(arange(0, 2*rotary_dim, 2) / HEAD_DIM))
-        // where HEAD_DIM=512 is the denominator, generating rotary_dim/2=64 frequencies.
-        // rope_cos_sin(pos, dim, theta) computes 1/(theta^(2i/dim)) for i in [0, dim/2).
-        // To match HF, we must pass head_dim (512) so the exponent denominator is correct,
-        // then slice to only keep the first rotary_ndims/2 frequencies.
+        // Partial-rotary RoPE, HF-aligned.
+        // HF convention (modeling_rope_utils._compute_proportional_rope_parameters + gemma4
+        // apply_rotary_pos_emb): inv_freq has rotary_ndims/2 real values followed by
+        // (head_dim-rotary_ndims)/2 zeros — total length head_dim/2. cos/sin over this
+        // inv_freq give real rotation for the first rotary_ndims/2 positions and identity
+        // (cos=1, sin=0) for the remaining nope positions. apply_rotary_pos_emb then
+        // splits rotate_half at head_dim/2 and pairs (x[i], x[i+head_dim/2]); the nope
+        // dims are multiplied by identity, so they pass through unchanged.
+        //
+        // We achieve the same by calling rope_cos_sin with head_dim (so inv_freq exponent
+        // denominator matches HF), slicing to the first rotary_ndims/2 real freqs, then
+        // padding to head_dim/2 with cos=1/sin=0 identity. Downstream apply_rope is called
+        // with rotary_ndims=head_dim so its rotate_half splits at head_dim/2 matching HF.
         auto cos_sin = ops::llm::rope_cos_sin(position_ids, head_dim_i, rope_theta_i, policy);
         if (rotary_ndims_i < head_dim_i) {
-            // Slice cos/sin from [B, S, head_dim/2] to [B, S, rotary_ndims/2]
             int64_t half_rotary = static_cast<int64_t>(rotary_ndims_i) / 2;
-            cos_sin.first = ops::slice(cos_sin.first, int64_t(0), half_rotary, int64_t(1), int64_t(2));
-            cos_sin.second = ops::slice(cos_sin.second, int64_t(0), half_rotary, int64_t(1), int64_t(2));
+            int64_t half_head = static_cast<int64_t>(head_dim_i) / 2;
+            int64_t nope_half = half_head - half_rotary;
+
+            auto cos_real = ops::slice(cos_sin.first, int64_t(0), half_rotary, int64_t(1), int64_t(2));
+            auto sin_real = ops::slice(cos_sin.second, int64_t(0), half_rotary, int64_t(1), int64_t(2));
+
+            auto* op_ctx = cos_sin.first.context();
+            auto batch_s = shape::dim(cos_sin.first, 0);
+            auto seq_s = shape::dim(cos_sin.first, 1);
+            auto nope_v = ops::const_vec(op_ctx, std::vector<int64_t>{nope_half});
+            auto nope_shape = shape::make({batch_s, seq_s, nope_v});
+
+            auto one_scalar = Tensor(ops::const_scalar(op_ctx, 1.0f), op_ctx).to(cos_real.dtype());
+            auto zero_scalar = Tensor(ops::const_scalar(op_ctx, 0.0f), op_ctx).to(sin_real.dtype());
+            auto cos_nope = shape::broadcast_to(one_scalar, nope_shape);
+            auto sin_nope = shape::broadcast_to(zero_scalar, nope_shape);
+
+            cos_sin.first = ops::concat({cos_real, cos_nope}, 2);
+            cos_sin.second = ops::concat({sin_real, sin_nope}, 2);
         }
 
         hidden_states = layers_[static_cast<size_t>(i)].forward(
