@@ -9,6 +9,7 @@
 #include <openvino/opsets/opset13.hpp>
 #include <openvino/core/except.hpp>
 #include <ov_ops/rotary_positional_embeddings.hpp>
+#include <transformations/rt_info/disable_fp16_compression.hpp>
 #include <transformations/rt_info/keep_const_precision.hpp>
 
 #include "modeling/ops/ops.hpp"
@@ -34,22 +35,35 @@ std::pair<Tensor, Tensor> rope_cos_sin(const Tensor& positions,
     }
 
     auto inv_freq_const = const_vec(ctx, inv_freq);
-    // Keep inv_freq Constant in f32 during GPU ConvertPrecision.
-    // f16 ULP on inv_freq (~5e-4 near 1.0) combined with large positions (~2000)
-    // produces ~1 rad error in pos × inv_freq, scrambling cos/sin at long
-    // contexts. Evidence: freqs[1]@pos=2000 was 1894.531 (=2000×f16(0.9476))
-    // without this mark, becomes 1894.927 (=f64-exact) with it. The
-    // MarkRopeInputsToKeepInMixedPrecision pass on the CPU plugin skips
-    // Constants by design, so the inv_freq Constant needs its own marker.
+    // Keep the entire RoPE cos/sin chain in f32 on GPU. f16 ULP = 4 at
+    // pos >= 4096 makes position_ids · inv_freq collapse consecutive
+    // positions onto the same value and scrambles cos beyond [-1, 1].
+    // enable_keep_const_precision alone doesn't suffice: the GPU plugin's
+    // transformations_pipeline.cpp sweeps disable_keep_const_precision on
+    // every node before CompressFloatConstants runs, and its
+    // IncreasePositionIdsPrecisionForRoPE pattern matches a MatMul-based
+    // cos chain, not the Multiply-based one built here. disable_fp16_compression
+    // is an orthogonal rt_info attribute that CompressFloatConstants and
+    // ConvertPrecision both honor, and that the GPU plugin's cleanup leaves
+    // untouched — so we mark the Constant plus the ops on the cos/sin path.
     ov::enable_keep_const_precision(inv_freq_const.get_node_shared_ptr());
+    ov::disable_fp16_compression(inv_freq_const.get_node_shared_ptr());
     auto inv_freq_shape =
         const_vec(ctx, std::vector<int64_t>{1, 1, static_cast<int64_t>(half_dim)});
     Tensor inv_freq_tensor(inv_freq_const, ctx);
     auto inv_freq_reshaped = inv_freq_tensor.reshape(inv_freq_shape, false);
+    ov::disable_fp16_compression(inv_freq_reshaped.output().get_node_shared_ptr());
 
     auto pos_f = positions.to(ov::element::f32);
-    auto freqs = pos_f.unsqueeze(2) * inv_freq_reshaped;
-    return {freqs.cos(), freqs.sin()};
+    auto pos_unsqueezed = pos_f.unsqueeze(2);
+    ov::disable_fp16_compression(pos_unsqueezed.output().get_node_shared_ptr());
+    auto freqs = pos_unsqueezed * inv_freq_reshaped;
+    ov::disable_fp16_compression(freqs.output().get_node_shared_ptr());
+    auto cos_out = freqs.cos();
+    auto sin_out = freqs.sin();
+    ov::disable_fp16_compression(cos_out.output().get_node_shared_ptr());
+    ov::disable_fp16_compression(sin_out.output().get_node_shared_ptr());
+    return {cos_out, sin_out};
 }
 
 Tensor apply_rope(const Tensor& x,
