@@ -141,6 +141,23 @@ public:
                     ov::Tensor key_cache = m_context.create_tensor(get_key_cache_precision(decoder_layer_id), key_cache_shape);
                     ov::Tensor value_cache = m_context.create_tensor(get_value_cache_precision(decoder_layer_id), value_cache_shape);
 
+                    // BUG B FIX 2026-04-22: zero-init newly-allocated K/V cache.
+                    // GPU memory from create_tensor is uninitialized; NaN bit patterns
+                    // in unwritten pad slots of the last block poison PA attention
+                    // via IEEE 0*NaN=NaN. Pre-fill with zeros so unused slots are safe.
+                    {
+                        ov::Tensor zero_key(get_key_cache_precision(decoder_layer_id), key_cache_shape);
+                        ov::Tensor zero_value(get_value_cache_precision(decoder_layer_id), value_cache_shape);
+                        std::memset(zero_key.data(), 0, zero_key.get_byte_size());
+                        std::memset(zero_value.data(), 0, zero_value.get_byte_size());
+                        ov::Coordinate zero_key_start(key_cache_shape.size(), 0);
+                        ov::Coordinate zero_value_start(value_cache_shape.size(), 0);
+                        ov::RemoteTensor key_full(key_cache, zero_key_start, key_cache_shape);
+                        ov::RemoteTensor value_full(value_cache, zero_value_start, value_cache_shape);
+                        key_full.copy_from(zero_key);
+                        value_full.copy_from(zero_value);
+                    }
+
                     if (m_key_cache.size() > decoder_layer_id && m_key_cache[decoder_layer_id]) {
                         ov::Coordinate end_key = m_key_cache[decoder_layer_id].get_shape();
                         ov::Coordinate end_value = m_value_cache[decoder_layer_id].get_shape();
@@ -173,6 +190,10 @@ public:
 
                     ov::Tensor key_cache(key_precision, key_cache_shape);
                     ov::Tensor value_cache(value_precision, value_cache_shape);
+
+                    // BUG B FIX 2026-04-22: zero-init newly-allocated K/V cache (CPU path).
+                    std::memset(key_cache.data(), 0, key_cache.get_byte_size());
+                    std::memset(value_cache.data(), 0, value_cache.get_byte_size());
 
                     auto key_cache_roi_end = static_cast<unsigned char*>(key_cache.data());
                     auto value_cache_roi_end = static_cast<unsigned char*>(value_cache.data());
